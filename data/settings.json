@@ -34,6 +34,13 @@
       "lon": 6.441242,
       "id": "la-clusaz-1792753418429",
       "main": false
+    },
+    {
+      "name": "Belfort",
+      "lat": 47.640938,
+      "lon": 6.857469,
+      "id": "belfort-1796853829336",
+      "main": false
     }
   ]
 }
