@@ -40,14 +40,14 @@
       "lat": 47.640938,
       "lon": 6.857469,
       "id": "belfort-1796853829336",
-      "main": true
+      "main": false
     },
     {
       "name": "Vyans-le-Val",
       "lat": 47.549567,
       "lon": 6.766905,
       "id": "vyans-le-val-1796975945054",
-      "main": false
+      "main": true
     }
   ]
 }
