@@ -48,6 +48,13 @@
       "lon": 6.766905,
       "id": "vyans-le-val-1796975945054",
       "main": true
+    },
+    {
+      "name": "Fribourg",
+      "lat": 48.765835,
+      "lon": 6.861437,
+      "id": "fribourg-1796997754982",
+      "main": false
     }
   ]
 }
