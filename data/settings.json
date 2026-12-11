@@ -48,6 +48,13 @@
       "lon": 6.766905,
       "id": "vyans-le-val-1796975945054",
       "main": false
+    },
+    {
+      "name": "Fribourg allemand",
+      "lat": 47.99592,
+      "lon": 7.839167,
+      "id": "fribourg-allemand-1796997874031",
+      "main": false
     }
   ]
 }
