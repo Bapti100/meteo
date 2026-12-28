@@ -12,7 +12,7 @@
       "lat": 45.883413,
       "lon": 6.323024,
       "id": "thônes-1788944473553",
-      "main": true
+      "main": false
     },
     {
       "name": "Livry-Gargan",
@@ -40,7 +40,7 @@
       "lat": 45.8937202,
       "lon": 6.4062705,
       "id": "beauregard-1798448232585",
-      "main": false
+      "main": true
     }
   ]
 }
