@@ -150,11 +150,60 @@ async function fetchForecast(loc, modelKey, days) {
       windMoy: Math.round(h.windspeed_10m?.[i] ?? 0), windRaf: Math.round(h.windgusts_10m?.[i] ?? 0),
       windDir: Math.round(h.winddirection_10m?.[i] ?? 0), humidity: Math.round(h.relativehumidity_2m?.[i] ?? 0),
       pressure: (h.pressure_msl && h.pressure_msl[i] != null) ? Math.round(h.pressure_msl[i]) : null,
+      // Nébulosité par étage — utile en montagne : un ciel haut couvert ne se
+      // voit pas forcément depuis le sol, un ciel bas couvert si.
+      cloudLow: h.cloud_cover_low?.[i] ?? null,
+      cloudMid: h.cloud_cover_mid?.[i] ?? null,
+      cloudHigh: h.cloud_cover_high?.[i] ?? null,
     });
   }
   const now = new Date(); now.setMinutes(0, 0, 0);
   const startIdx = rows.findIndex((r) => r.t.getTime() >= now.getTime());
   return startIdx >= 0 ? rows.slice(startIdx) : rows;
+}
+
+// Regroupe les codes météo WMO en grandes familles, pour comparer "le même
+// temps en gros" entre modèles sans être trop strict sur le code exact.
+function codeGroup(code) {
+  if (code == null) return 'na';
+  if (code === 0 || code === 1) return 'clear';
+  if (code === 2 || code === 3 || code === 45 || code === 48) return 'cloud';
+  if ([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82].includes(code)) return 'rain';
+  if ([71, 73, 75, 77, 85, 86].includes(code)) return 'snow';
+  if ([95, 96, 99].includes(code)) return 'storm';
+  return 'other';
+}
+
+// Indice de fiabilité "maison", inspiré de ce qui se fait chez Meteociel
+// (diagrammes de fiabilité par échéance) et Meteoblue (indice de confiance
+// basé sur l'accord entre scénarios) : comme on n'a pas accès gratuitement à
+// PE-AROME, on recoupe ici les PRÉVISIONS DES 3 MODÈLES (AROME/ICON-EU/GFS)
+// pour la même heure réelle quand elles se chevauchent — s'ils sont proches,
+// c'est plutôt fiable ; s'ils divergent beaucoup sur la température, la
+// pluie ou le type de temps, l'indice chute (jusqu'à 0% si le désaccord est
+// total). On combine ça avec une décroissance liée à l'échéance, car la
+// fiabilité baisse aussi mécaniquement avec le temps même quand les modèles
+// sont d'accord (ils peuvent converger à tort).
+function computeReliability(preds, hoursAhead) {
+  let base;
+  if (preds.length >= 2) {
+    const temps = preds.map((p) => p.temp);
+    const tempSpread = Math.max(...temps) - Math.min(...temps);
+    const rainFlags = preds.map((p) => p.precip > 0.2);
+    const precipMismatch = rainFlags.some((f) => f) && rainFlags.some((f) => !f);
+    const groups = preds.map((p) => codeGroup(p.weathercode));
+    const codeMismatch = new Set(groups).size > 1;
+    let penalty = Math.min(45, tempSpread * 6);
+    if (precipMismatch) penalty += 20;
+    if (codeMismatch) penalty += 15;
+    base = Math.max(5, 100 - penalty);
+  } else {
+    // Un seul modèle dispo à cette échéance : pas de recoupement possible,
+    // on ne pénalise que par l'échéance (valeur neutre de départ).
+    base = 85;
+  }
+  const decay = Math.max(0.4, 1 - hoursAhead / 420);
+  return Math.min(100, Math.max(0, Math.round((base * decay) / 5) * 5));
 }
 
 async function fetchBlendedTimeline(loc) {
@@ -171,16 +220,29 @@ async function fetchBlendedTimeline(loc) {
     .map((r, i) => (r.status === 'rejected' ? `${MODELS[i]} : ${r.reason.message}` : null))
     .filter(Boolean);
 
+  // Index par horodatage pour pouvoir recouper les 3 modèles à la même heure réelle.
+  const byTime = (arr) => { const m = new Map(); arr.forEach((r) => m.set(r.t.getTime(), r)); return m; };
+  const aromeMap = byTime(arome), iconMap = byTime(icon), gfsMap = byTime(gfs);
+  const now = new Date(); now.setMinutes(0, 0, 0);
+  const reliabilityFor = (r) => {
+    const tms = r.t.getTime();
+    const preds = [aromeMap.get(tms), iconMap.get(tms), gfsMap.get(tms)]
+      .filter(Boolean)
+      .map((p) => ({ temp: p.temp, weathercode: p.weathercode, precip: p.precip }));
+    const hoursAhead = Math.max(0, (tms - now.getTime()) / 3600000);
+    return computeReliability(preds, hoursAhead);
+  };
+
   const rows = [];
   const n1 = Math.min(42, arome.length);
-  for (let i = 0; i < n1; i++) rows.push({ ...arome[i], model: i === 0 ? 'AROME' : null, phase: 'arome' });
+  for (let i = 0; i < n1; i++) rows.push({ ...arome[i], model: i === 0 ? 'AROME' : null, phase: 'arome', reliability: reliabilityFor(arome[i]) });
   const n2 = Math.min(84, icon.length);
-  for (let i = n1; i < n2; i++) rows.push({ ...icon[i], model: i === n1 ? 'ICON-EU' : null, phase: 'icon' });
+  for (let i = n1; i < n2; i++) rows.push({ ...icon[i], model: i === n1 ? 'ICON-EU' : null, phase: 'icon', reliability: reliabilityFor(icon[i]) });
   let dailyStarted = false;
   for (let i = n2; i < gfs.length; i++) {
     const r = gfs[i];
     if ([2, 8, 14, 20].includes(r.hour)) {
-      rows.push({ ...r, model: !dailyStarted ? 'GFS' : null, phase: 'gfs-daily' });
+      rows.push({ ...r, model: !dailyStarted ? 'GFS' : null, phase: 'gfs-daily', reliability: reliabilityFor(r) });
       dailyStarted = true;
     }
   }
@@ -576,8 +638,15 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
         </div>
       </div>
 
+      {/* Nébulosité par altitude — affichée au-dessus des diagrammes du modèle */}
+      {!chartState.loading && !chartState.error && hourly.length > 0 && (
+        <div style={{ padding: '14px 8px 0 0', marginLeft: 8 }}>
+          <CloudLayersStrip hourly={hourly} model={model} />
+        </div>
+      )}
+
       {/* Graphique température / précipitations — amplitude maximale du modèle */}
-      <div style={{ padding: '14px 8px 4px 0', marginLeft: 8 }}>
+      <div style={{ padding: '10px 8px 4px 0', marginLeft: 8 }}>
         <div style={{ fontSize: 12.5, fontWeight: 500, marginLeft: 8, marginBottom: 2 }}>
           Courbe {model} — {hourly.length > 0 ? `${hourly.length} h de données` : '…'}{model === 'GFS' ? ` (pas de ${GFS_STEP_HOURS}h)` : ''}
         </div>
@@ -678,6 +747,9 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
       <div style={{ padding: '0 16px 4px', fontSize: 13, fontWeight: 600 }}>Prévision détaillée (modèle selon l'échéance)</div>
       <div style={{ padding: '0 16px 6px', fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
         AROME jusqu'à 42h, puis ICON-EU jusqu'à 84h, puis GFS toutes les 6h au-delà.
+        La colonne <b>Fiabilité</b> recoupe ce que prédisent les 3 modèles à la même heure (température,
+        pluie, type de temps) — vert si les scénarios s'accordent, rouge s'ils divergent fortement ou
+        "0%" en cas de désaccord total — combiné à une baisse liée à l'échéance.
       </div>
       {timelineErrors.length > 0 && <ErrorBox message={`Certaines sources ont échoué : ${timelineErrors.join(' · ')}`} />}
       {timelineState.loading && <Loading label="Chargement de la frise…" />}
@@ -687,11 +759,11 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
             <thead>
               <tr style={{ background: C.panel }}>
                 <Th>Jour</Th><Th>Heure</Th><Th>Temp.</Th><Th>Temp. ressentie</Th><Th colSpan={3}>Vent km/h</Th>
-                <Th>Pluie 1h</Th><Th>Humid.</Th><Th>Pression</Th><Th>Temps</Th><Th>Modèle</Th>
+                <Th>Pluie 1h</Th><Th>Humid.</Th><Th>Pression</Th><Th>Temps</Th><Th>Modèle</Th><Th title="Accord entre modèles + échéance">Fiabilité</Th>
               </tr>
               <tr style={{ background: C.panel }}>
                 <Th /><Th /><Th /><Th /><Th style={{ textAlign: 'center' }}>dir.</Th><Th style={{ textAlign: 'center' }}>moy.</Th><Th style={{ textAlign: 'center' }}>raf.</Th>
-                <Th /><Th /><Th /><Th /><Th />
+                <Th /><Th /><Th /><Th /><Th /><Th />
               </tr>
             </thead>
             <tbody>
@@ -703,7 +775,7 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
                 return (
                   <React.Fragment key={i}>
                     {i === firstDailyIdx && (
-                      <tr><td colSpan={12} style={{ background: '#eef1f5', padding: '6px 10px', color: C.muted, fontSize: 10.5, borderTop: `1px solid ${C.border}` }}>Météo par jour — résolution 6h</td></tr>
+                      <tr><td colSpan={13} style={{ background: '#eef1f5', padding: '6px 10px', color: C.muted, fontSize: 10.5, borderTop: `1px solid ${C.border}` }}>Météo par jour — résolution 6h</td></tr>
                     )}
                     <tr style={{ borderTop: `1px solid ${C.border}` }}>
                       {r.daySpan > 0 && (
@@ -722,6 +794,10 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
                       <td style={{ padding: '4px 8px', textAlign: 'center', background: '#ece9f7' }}>{r.pressure != null ? `${r.pressure} hPa` : '--'}</td>
                       <td style={{ padding: '4px 8px', textAlign: 'center', background: '#eaf6fb' }} title={text}><Icon size={16} color={iconColor(r.weathercode)} /></td>
                       <Td style={{ textAlign: 'center', color: r.model ? (MODEL_INFO[r.model]?.color || C.text) : C.muted, fontWeight: r.model ? 700 : 400 }}>{r.model || ''}</Td>
+                      <td style={{ padding: '4px 8px', textAlign: 'center', fontWeight: 600, background: reliabilityColor(r.reliability), color: reliabilityTextColor(r.reliability) }}
+                        title="Basée sur l'accord entre AROME/ICON-EU/GFS à cette heure et sur l'échéance">
+                        {r.reliability}%
+                      </td>
                     </tr>
                   </React.Fragment>
                 );
@@ -774,6 +850,62 @@ function PrecipBoxPlot({ data, color }) {
     </svg>
   );
 }
+
+/* --- Nébulosité par étage d'altitude (façon Meteoblue), au-dessus des courbes du modèle ---
+   Très utile en montagne : un ciel haut couvert ne change rien depuis le sol, un ciel bas
+   couvert si. On réutilise cloud_cover_low/mid/high, déjà récupérés avec les prévisions. */
+function CloudLayersStrip({ hourly, model }) {
+  const series = chartSeries(hourly, model);
+  if (series.length === 0) return null;
+  const ROWS = [
+    { key: 'cloudHigh', label: 'Haute (>6000 m)' },
+    { key: 'cloudMid', label: 'Moyenne (2-6000 m)' },
+    { key: 'cloudLow', label: 'Basse (<2000 m)' },
+  ];
+  const rowH = 20, padL = 98, padR = 10, padT = 2, padB = 14;
+  const W = 640;
+  const innerW = W - padL - padR;
+  const H = padT + ROWS.length * rowH + padB;
+  const n = series.length;
+  const colW = innerW / n;
+  const xInterval = Math.max(1, Math.ceil(n / 9));
+  return (
+    <div style={{ marginBottom: 2 }}>
+      <div style={{ fontSize: 12.5, fontWeight: 500, marginLeft: 8, marginBottom: 2 }}>
+        Nébulosité par altitude
+      </div>
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ display: 'block' }}>
+        {ROWS.map((row, ri) => (
+          <g key={row.key}>
+            <text x={padL - 6} y={padT + ri * rowH + rowH / 2 + 3} fontSize="9" fill={C.muted} textAnchor="end">{row.label}</text>
+            {series.map((s, i) => {
+              const v = s[row.key];
+              if (v == null) {
+                return (
+                  <rect key={i} x={padL + i * colW} y={padT + ri * rowH} width={Math.max(0.5, colW - 0.5)} height={rowH - 2} fill="#f0f1f3" />
+                );
+              }
+              const alpha = 0.06 + (v / 100) * 0.85;
+              return (
+                <rect key={i} x={padL + i * colW} y={padT + ri * rowH} width={Math.max(0.5, colW - 0.5)} height={rowH - 2}
+                  fill="#4b5768" fillOpacity={alpha} rx={1}>
+                  <title>{`${row.label} — ${s.xLabel} : ${Math.round(v)}% de couverture`}</title>
+                </rect>
+              );
+            })}
+          </g>
+        ))}
+        {series.map((s, i) => (i % xInterval === 0 ? (
+          <text key={'t' + i} x={padL + i * colW + colW / 2} y={H - 3} fontSize="8" fill={C.muted} textAnchor="middle">{s.xLabel}</text>
+        ) : null))}
+      </svg>
+      <div style={{ fontSize: 10, color: C.muted, padding: '2px 4px 0', lineHeight: 1.3 }}>
+        Plus une case est foncée, plus la couche est couverte à cette échéance — utile en montagne pour distinguer un ciel haut voilé d'un vrai couvert bas.
+      </div>
+    </div>
+  );
+}
+
 function Th({ children, style, colSpan }) { return <th colSpan={colSpan} style={{ textAlign: 'left', padding: '7px 8px', color: C.muted, fontWeight: 500, fontSize: 10, ...style }}>{children}</th>; }
 function Td({ children, style }) { return <td style={{ padding: '4px 8px', color: C.text, whiteSpace: 'nowrap', ...style }}>{children}</td>; }
 
@@ -832,6 +964,17 @@ function apparentTemp(tempC, humidityPct, windKmh) {
 }
 function windColor(v) { return scaleColor(v, WIND_STOPS); }
 function humColor(v) { return scaleColor(v, HUM_STOPS); }
+// Fiabilité : vert = bon accord entre modèles / échéance proche, rouge = fort désaccord ou très lointain.
+function reliabilityColor(pct) {
+  if (pct >= 70) return '#dcf3e3';
+  if (pct >= 40) return '#fdecc8';
+  return '#fbdada';
+}
+function reliabilityTextColor(pct) {
+  if (pct >= 70) return '#1f7a44';
+  if (pct >= 40) return '#9a6a0a';
+  return '#a13333';
+}
 function iconColor(code) {
   if (code == null) return '#9aa3ad';
   if (code === 0 || code === 1) return '#f0b429';
