@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import {
   ResponsiveContainer, ComposedChart, Line, XAxis, YAxis,
-  CartesianGrid, Tooltip, Bar
+  CartesianGrid, Tooltip, Bar, ReferenceLine
 } from 'recharts';
 import { fetchSettings, saveSettings, githubConfigured, checkPassword, passwordConfigured } from './githubStore';
 import maplibregl from 'maplibre-gl';
@@ -290,7 +290,7 @@ async function fetchEnsemble(loc, modelKey) {
     const mean850 = vals850.reduce((a, b) => a + b, 0) / (vals850.length || 1);
     const mean500 = vals500.reduce((a, b) => a + b, 0) / (vals500.length || 1);
     const row = {
-      hour: off, control850: vals850[0], control500: vals500[0],
+      ts: new Date(time[i]).getTime(), hour: off, control850: vals850[0], control500: vals500[0],
       mean850: Math.round(mean850 * 10) / 10, mean500: Math.round(mean500 * 10) / 10,
       precipMin: percentile(valsPrecip, 0), precipP25: percentile(valsPrecip, 25),
       precipMedian: percentile(valsPrecip, 50), precipP75: percentile(valsPrecip, 75),
@@ -315,9 +315,9 @@ async function fetchEnsemble(loc, modelKey) {
 function chartSeries(hourly, model) {
   if (model === 'GFS') {
     return hourly.filter((r) => r.hour % GFS_STEP_HOURS === 0)
-      .map((r) => ({ ...r, xLabel: `${r.t.getDate()}/${r.t.getMonth() + 1} ${String(r.hour).padStart(2, '0')}h` }));
+      .map((r) => ({ ...r, ts: r.t.getTime(), xLabel: `${r.t.getDate()}/${r.t.getMonth() + 1} ${String(r.hour).padStart(2, '0')}h` }));
   }
-  return hourly.map((r) => ({ ...r, xLabel: `${String(r.hour).padStart(2, '0')}h` }));
+  return hourly.map((r) => ({ ...r, ts: r.t.getTime(), xLabel: `${String(r.hour).padStart(2, '0')}h` }));
 }
 
 function aggregateDaily(hourly) {
@@ -336,6 +336,58 @@ function aggregateDaily(hourly) {
       precip: Math.round(d.precip * 10) / 10, weathercode: parseInt(dominant, 10),
     };
   });
+}
+
+/* --- Axe temporel commun à tous les graphiques ---
+   Tous les graphes partagent la même marge gauche/droite (en pixels) et le même
+   domaine temporel : une même position horizontale = le même instant partout. */
+const PAD_L = 40, PAD_R = 34;
+const DAY_LINE = '#7d8795';
+function midnightsIn(d0, d1) {
+  const out = [];
+  const d = new Date(d0); d.setHours(0, 0, 0, 0);
+  while (d.getTime() <= d1) { if (d.getTime() >= d0) out.push(d.getTime()); d.setDate(d.getDate() + 1); }
+  return out;
+}
+function timeTicks(d0, d1) {
+  const span = (d1 - d0) / 3600000;
+  const stepH = span <= 72 ? 6 : span <= 130 ? 12 : 24;
+  const out = [];
+  const d = new Date(d0); d.setHours(0, 0, 0, 0);
+  while (d.getTime() <= d1) {
+    for (let hh = 0; hh < 24; hh += stepH) {
+      const x = new Date(d); x.setHours(hh, 0, 0, 0);
+      if (x.getTime() >= d0 && x.getTime() <= d1) out.push(x.getTime());
+    }
+    d.setDate(d.getDate() + 1);
+  }
+  return out;
+}
+function tickLabel(ts) {
+  const d = new Date(ts);
+  if (d.getHours() === 0) return d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric' });
+  return `${d.getHours()}h`;
+}
+function fullLabel(ts) {
+  return new Date(ts).toLocaleString('fr-FR', { weekday: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+function xAxisProps(domain) {
+  return {
+    dataKey: 'ts', type: 'number', domain, ticks: timeTicks(domain[0], domain[1]), tickFormatter: tickLabel,
+    allowDataOverflow: true, scale: 'linear', padding: { left: 0, right: 0 },
+    tick: { fontSize: 9, fill: C.muted }, tickLine: false, axisLine: { stroke: C.border2 },
+  };
+}
+function useWidth() {
+  const ref = useRef(null);
+  const [w, setW] = useState(0);
+  useEffect(() => {
+    const el = ref.current; if (!el) return undefined;
+    const ro = new ResizeObserver(() => setW(el.clientWidth));
+    ro.observe(el); setW(el.clientWidth);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, w];
 }
 
 /* --- petit hook pour données asynchrones --- */
@@ -591,6 +643,13 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
   const ensemble = ensembleState.data || [];
   const firstDailyIdx = timeline.findIndex((r) => r.phase === 'gfs-daily');
 
+  // Domaine temporel commun à tous les graphiques (même instant = même x partout)
+  const stepMs = (model === 'GFS' ? GFS_STEP_HOURS : 1) * 3600000;
+  const allTs = [...hourly.map((r) => r.t.getTime()), ...ensemble.map((r) => r.ts)].filter((v) => Number.isFinite(v));
+  const domain = allTs.length ? [Math.min(...allTs) - stepMs / 2, Math.max(...allTs) + stepMs / 2] : [0, 1];
+  const dayLines = midnightsIn(domain[0], domain[1]).filter((ts) => ts > domain[0]);
+  const chartTooltip = { contentStyle: { background: '#fff', border: `1px solid ${C.border2}`, fontSize: 11, borderRadius: 4 }, labelStyle: { color: C.muted }, labelFormatter: fullLabel };
+
   return (
     <div>
       <div style={{ padding: '16px 16px 10px', borderBottom: `1px solid ${C.border}` }}>
@@ -640,27 +699,28 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
 
       {/* Nébulosité par altitude — affichée au-dessus des diagrammes du modèle */}
       {!chartState.loading && !chartState.error && hourly.length > 0 && (
-        <div style={{ padding: '14px 8px 0 0', marginLeft: 8 }}>
-          <CloudLayersStrip hourly={hourly} model={model} />
+        <div style={{ padding: '14px 0 0' }}>
+          <CloudLayersStrip hourly={hourly} model={model} domain={domain} stepMs={stepMs} />
         </div>
       )}
 
       {/* Graphique température / précipitations — amplitude maximale du modèle */}
-      <div style={{ padding: '10px 8px 4px 0', marginLeft: 8 }}>
-        <div style={{ fontSize: 12.5, fontWeight: 500, marginLeft: 8, marginBottom: 2 }}>
+      <div style={{ padding: '10px 0 4px' }}>
+        <div style={{ fontSize: 12.5, fontWeight: 500, marginLeft: 16, marginBottom: 2 }}>
           Courbe {model} — {hourly.length > 0 ? `${hourly.length} h de données` : '…'}{model === 'GFS' ? ` (pas de ${GFS_STEP_HOURS}h)` : ''}
         </div>
         {chartState.loading && <Loading />}
         {chartState.error && <ErrorBox message={`${model} : ${chartState.error}`} />}
         {!chartState.loading && !chartState.error && (
           <ResponsiveContainer width="100%" height={190}>
-            <ComposedChart data={chartSeries(hourly, model)} margin={{ top: 4, right: 12, left: -18, bottom: 0 }}>
+            <ComposedChart data={chartSeries(hourly, model)} margin={{ top: 4, right: 0, left: 0, bottom: 0 }}>
               <CartesianGrid stroke={C.border} vertical={false} />
-              <XAxis dataKey="xLabel" tick={{ fontSize: 9, fill: C.muted }} interval={model === 'GFS' ? 3 : Math.ceil(hourly.length / 12)} tickLine={false} axisLine={{ stroke: C.border2 }} />
-              <YAxis yAxisId="temp" tick={{ fontSize: 9.5, fill: C.muted }} tickLine={false} axisLine={false} width={28} />
-              <YAxis yAxisId="precip" orientation="right" tick={{ fontSize: 9.5, fill: C.muted }} tickLine={false} axisLine={false} width={22} />
-              <Tooltip contentStyle={{ background: '#fff', border: `1px solid ${C.border2}`, fontSize: 11, borderRadius: 4 }} labelStyle={{ color: C.muted }} />
-              <Bar yAxisId="precip" dataKey="precip" fill="#2f8fce" opacity={0.45} radius={[2, 2, 0, 0]} />
+              <XAxis {...xAxisProps(domain)} />
+              <YAxis yAxisId="temp" tick={{ fontSize: 9.5, fill: C.muted }} tickLine={false} axisLine={false} width={PAD_L} />
+              <YAxis yAxisId="precip" orientation="right" tick={{ fontSize: 9.5, fill: C.muted }} tickLine={false} axisLine={false} width={PAD_R} />
+              <Tooltip {...chartTooltip} />
+              {dayLines.map((ts) => <ReferenceLine key={ts} yAxisId="temp" x={ts} stroke={DAY_LINE} strokeWidth={1.2} />)}
+              <Bar yAxisId="precip" dataKey="precip" fill="#2f8fce" opacity={0.45} barSize={model === 'GFS' ? 6 : 3} radius={[2, 2, 0, 0]} />
               <Line yAxisId="temp" type="monotone" dataKey="temp" stroke={MODEL_INFO[model].color} strokeWidth={2} dot={false} />
             </ComposedChart>
           </ResponsiveContainer>
@@ -668,10 +728,10 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
       </div>
 
       {/* Diagramme d'ensemble */}
-      <div style={{ margin: '4px 16px 18px', border: `1px solid ${C.border}`, borderRadius: 6, background: C.panel }}>
+      <div style={{ margin: '4px 0 18px', borderTop: `1px solid ${C.border}`, borderBottom: `1px solid ${C.border}`, background: C.panel }}>
         <button onClick={() => setShowEnsemble((s) => !s)} style={{
           width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-          background: 'none', border: 'none', padding: '11px 14px', color: C.text, cursor: 'pointer',
+          background: 'none', border: 'none', padding: '11px 16px', color: C.text, cursor: 'pointer',
         }}>
           <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 13, fontWeight: 500 }}>
             <Info size={14} color={C.muted} /> Diagramme d'ensemble — {model} ({ENSEMBLE_DAYS[model]} j{model === 'GFS' ? `, pas ${GFS_STEP_HOURS}h` : ''})
@@ -679,8 +739,8 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
           <ChevronRight size={15} style={{ transform: showEnsemble ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }} color={C.muted} />
         </button>
         {showEnsemble && (
-          <div style={{ padding: '0 10px 14px' }}>
-            <div style={{ fontSize: 11, color: C.muted, padding: '0 4px 8px', lineHeight: 1.4 }}>
+          <div style={{ padding: '0 0 14px' }}>
+            <div style={{ fontSize: 11, color: C.muted, padding: '0 16px 8px', lineHeight: 1.4 }}>
               Ensemble {ENSEMBLE_API[model]} (Open-Meteo) — le produit PE-AROME de Météo-France n'étant pas
               disponible gratuitement, ceci est l'équivalent le plus proche. Chaque trait fin coloré est un
               <b> membre</b> de l'ensemble (une simulation avec de légères perturbations initiales) ; le trait
@@ -696,13 +756,14 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
             {ensembleState.error && <ErrorBox message={ensembleState.error} />}
             {!ensembleState.loading && !ensembleState.error && ensemble.length > 0 && (
               <>
-                <div style={{ fontSize: 10.5, color: C.muted, margin: '0 4px 2px' }}>Temp. 850 hPa (°C)</div>
+                <div style={{ fontSize: 10.5, color: C.muted, margin: '0 16px 2px' }}>Temp. 850 hPa (°C)</div>
                 <ResponsiveContainer width="100%" height={130}>
-                  <ComposedChart data={ensemble} margin={{ top: 4, right: 10, left: -20, bottom: 0 }}>
+                  <ComposedChart data={ensemble} margin={{ top: 4, right: PAD_R, left: 0, bottom: 0 }}>
                     <CartesianGrid stroke={C.border} vertical={false} />
-                    <XAxis dataKey="hour" tick={{ fontSize: 9, fill: C.muted }} interval={Math.max(1, Math.ceil(ensemble.length / 8))} tickLine={false} axisLine={{ stroke: C.border2 }} />
-                    <YAxis tick={{ fontSize: 9, fill: C.muted }} tickLine={false} axisLine={false} width={24} />
-                    <Tooltip contentStyle={{ background: '#fff', border: `1px solid ${C.border2}`, fontSize: 10.5, borderRadius: 4 }} />
+                    <XAxis {...xAxisProps(domain)} />
+                    <YAxis tick={{ fontSize: 9, fill: C.muted }} tickLine={false} axisLine={false} width={PAD_L} />
+                    <Tooltip {...chartTooltip} />
+                    {dayLines.map((ts) => <ReferenceLine key={ts} x={ts} stroke={DAY_LINE} strokeWidth={1.2} />)}
                     {Array.from({ length: 8 }, (_, i) => (
                       <Line key={i} type="monotone" dataKey={'m850_' + i} stroke={MEMBER_COLORS[i]} strokeWidth={1} dot={false} opacity={0.55} connectNulls />
                     ))}
@@ -710,13 +771,14 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
                     <Line type="monotone" dataKey="mean850" stroke="#dc2626" strokeWidth={2.4} dot={false} connectNulls />
                   </ComposedChart>
                 </ResponsiveContainer>
-                <div style={{ fontSize: 10.5, color: C.muted, margin: '6px 4px 2px' }}>Temp. 500 hPa (°C)</div>
+                <div style={{ fontSize: 10.5, color: C.muted, margin: '6px 16px 2px' }}>Temp. 500 hPa (°C)</div>
                 <ResponsiveContainer width="100%" height={130}>
-                  <ComposedChart data={ensemble} margin={{ top: 4, right: 10, left: -20, bottom: 0 }}>
+                  <ComposedChart data={ensemble} margin={{ top: 4, right: PAD_R, left: 0, bottom: 0 }}>
                     <CartesianGrid stroke={C.border} vertical={false} />
-                    <XAxis dataKey="hour" tick={{ fontSize: 9, fill: C.muted }} interval={Math.max(1, Math.ceil(ensemble.length / 8))} tickLine={false} axisLine={{ stroke: C.border2 }} />
-                    <YAxis tick={{ fontSize: 9, fill: C.muted }} tickLine={false} axisLine={false} width={24} />
-                    <Tooltip contentStyle={{ background: '#fff', border: `1px solid ${C.border2}`, fontSize: 10.5, borderRadius: 4 }} />
+                    <XAxis {...xAxisProps(domain)} />
+                    <YAxis tick={{ fontSize: 9, fill: C.muted }} tickLine={false} axisLine={false} width={PAD_L} />
+                    <Tooltip {...chartTooltip} />
+                    {dayLines.map((ts) => <ReferenceLine key={ts} x={ts} stroke={DAY_LINE} strokeWidth={1.2} />)}
                     {Array.from({ length: 8 }, (_, i) => (
                       <Line key={i} type="monotone" dataKey={'m500_' + i} stroke={MEMBER_COLORS[i]} strokeWidth={1} dot={false} opacity={0.55} connectNulls />
                     ))}
@@ -724,16 +786,16 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
                     <Line type="monotone" dataKey="mean500" stroke="#dc2626" strokeWidth={2.4} dot={false} connectNulls />
                   </ComposedChart>
                 </ResponsiveContainer>
-                <div style={{ fontSize: 10.5, color: C.muted, margin: '6px 4px 2px' }}>
+                <div style={{ fontSize: 10.5, color: C.muted, margin: '6px 16px 2px' }}>
                   Précipitations — boîte à moustaches par heure (façon Météociel)
                 </div>
-                <PrecipBoxPlot data={ensemble} color="#2f6fd1" />
-                <div style={{ display: 'flex', gap: 14, padding: '6px 4px 0', fontSize: 10.5, flexWrap: 'wrap' }}>
+                <PrecipBoxPlot data={ensemble} color="#2f6fd1" domain={domain} stepMs={stepMs} />
+                <div style={{ display: 'flex', gap: 14, padding: '6px 16px 0', fontSize: 10.5, flexWrap: 'wrap' }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: C.muted }}><span style={{ width: 8, height: 8, background: '#2f6fd1', opacity: 0.6, display: 'inline-block', borderRadius: 1 }} /> Boîte = 25e–75e percentile (50% des membres)</span>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: C.muted }}><span style={{ width: 10, height: 1.5, background: '#2f6fd1', display: 'inline-block' }} /> Trait fin = min–max</span>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: C.muted }}><span style={{ width: 7, height: 7, borderRadius: '50%', background: '#7c3aed', display: 'inline-block' }} /> Risque neige</span>
                 </div>
-                <div style={{ display: 'flex', gap: 14, padding: '6px 4px 0', fontSize: 10.5, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: 14, padding: '6px 16px 0', fontSize: 10.5, flexWrap: 'wrap' }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: C.muted }}><span style={{ width: 10, height: 2.5, background: '#1e3a8a', display: 'inline-block' }} /> Run de contrôle</span>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: C.muted }}><span style={{ width: 10, height: 2.5, background: '#dc2626', display: 'inline-block' }} /> Moyenne des scénarios (temp. 850/500 hPa)</span>
                 </div>
@@ -811,96 +873,105 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
 }
 const MEMBER_COLORS = ['#8b5cf6', '#ec4899', '#f59e0b', '#10b981', '#06b6d4', '#84cc16', '#f43f5e', '#6366f1'];
 
-/* --- Box-plot des précipitations d'ensemble (façon Météociel) --- */
-function PrecipBoxPlot({ data, color }) {
-  const W = 640, H = 130, padL = 34, padR = 8, padT = 8, padB = 20;
-  const innerW = W - padL - padR, innerH = H - padT - padB;
-  const n = data.length;
-  if (n === 0) return null;
+/* --- Box-plot des précipitations d'ensemble (façon Météociel), axe temporel commun --- */
+function PrecipBoxPlot({ data, color, domain, stepMs }) {
+  const [ref, W] = useWidth();
+  const H = 142, padT = 8, padB = 32;
+  const innerW = Math.max(1, W - PAD_L - PAD_R), innerH = H - padT - padB;
+  const [d0, d1] = domain;
+  const xs = (ts) => PAD_L + ((ts - d0) / (d1 - d0)) * innerW;
   const maxVal = Math.max(1, ...data.map((d) => d.precipMax || 0)) * 1.15;
-  const x = (i) => padL + (n <= 1 ? innerW / 2 : (i / (n - 1)) * innerW);
   const y = (v) => padT + innerH - (Math.min(v, maxVal) / maxVal) * innerH;
-  const boxW = Math.max(2.5, Math.min(12, (innerW / n) * 0.55));
-  const xInterval = Math.max(1, Math.ceil(n / 9));
+  const cellW = (stepMs / (d1 - d0)) * innerW;
+  const boxW = Math.max(2.5, Math.min(12, cellW * 0.55));
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ display: 'block' }}>
-      {[0, 0.5, 1].map((f, idx) => {
-        const v = maxVal * f;
-        return (
-          <g key={idx}>
-            <line x1={padL} x2={W - padR} y1={y(v)} y2={y(v)} stroke={C.border} strokeWidth={1} />
-            <text x={padL - 5} y={y(v) + 3} fontSize="9" fill={C.muted} textAnchor="end">{Math.round(v * 10) / 10}</text>
-          </g>
-        );
-      })}
-      {data.map((d, i) => {
-        const cx = x(i);
-        if (!d.precipMax) return d.snow ? <circle key={i} cx={cx} cy={H - 6} r={2.3} fill="#7c3aed" /> : null;
-        return (
-          <g key={i}>
-            <line x1={cx} x2={cx} y1={y(d.precipMin)} y2={y(d.precipMax)} stroke={color} strokeWidth={1.3} />
-            <rect x={cx - boxW / 2} y={y(d.precipP75)} width={boxW} height={Math.max(1, y(d.precipP25) - y(d.precipP75))} fill={color} opacity={0.6} rx={1} />
-            {d.snow && <circle cx={cx} cy={H - 6} r={2.3} fill="#7c3aed" />}
-          </g>
-        );
-      })}
-      {data.map((d, i) => (i % xInterval === 0 ? (
-        <text key={'t' + i} x={x(i)} y={H - 4} fontSize="8.5" fill={C.muted} textAnchor="middle">{d.hour}</text>
-      ) : null))}
-    </svg>
+    <div ref={ref}>
+      {W > 0 && data.length > 0 && (
+        <svg width={W} height={H} style={{ display: 'block' }}>
+          {[0, 0.5, 1].map((f, idx) => {
+            const v = maxVal * f;
+            return (
+              <g key={idx}>
+                <line x1={PAD_L} x2={W - PAD_R} y1={y(v)} y2={y(v)} stroke={C.border} strokeWidth={1} />
+                <text x={PAD_L - 5} y={y(v) + 3} fontSize="9" fill={C.muted} textAnchor="end">{Math.round(v * 10) / 10}</text>
+              </g>
+            );
+          })}
+          {midnightsIn(d0, d1).filter((ts) => ts > d0).map((ts) => (
+            <line key={ts} x1={xs(ts)} x2={xs(ts)} y1={padT} y2={padT + innerH} stroke={DAY_LINE} strokeWidth={1.2} />
+          ))}
+          {data.map((d, i) => {
+            const cx = xs(d.ts);
+            if (!d.precipMax) return d.snow ? <circle key={i} cx={cx} cy={H - 20} r={2.3} fill="#7c3aed" /> : null;
+            return (
+              <g key={i}>
+                <line x1={cx} x2={cx} y1={y(d.precipMin)} y2={y(d.precipMax)} stroke={color} strokeWidth={1.3} />
+                <rect x={cx - boxW / 2} y={y(d.precipP75)} width={boxW} height={Math.max(1, y(d.precipP25) - y(d.precipP75))} fill={color} opacity={0.6} rx={1} />
+                {d.snow && <circle cx={cx} cy={H - 20} r={2.3} fill="#7c3aed" />}
+              </g>
+            );
+          })}
+          {timeTicks(d0, d1).map((ts) => (
+            <text key={'t' + ts} x={xs(ts)} y={H - 4} fontSize="9" fill={C.muted} textAnchor="middle">{tickLabel(ts)}</text>
+          ))}
+        </svg>
+      )}
+    </div>
   );
 }
 
-/* --- Nébulosité par étage d'altitude (façon Meteoblue), au-dessus des courbes du modèle ---
+/* --- Nébulosité par étage d'altitude (façon Meteoblue), axe temporel commun ---
    Très utile en montagne : un ciel haut couvert ne change rien depuis le sol, un ciel bas
    couvert si. On réutilise cloud_cover_low/mid/high, déjà récupérés avec les prévisions. */
-function CloudLayersStrip({ hourly, model }) {
+function CloudLayersStrip({ hourly, model, domain, stepMs }) {
+  const [ref, W] = useWidth();
   const series = chartSeries(hourly, model);
-  if (series.length === 0) return null;
   const ROWS = [
-    { key: 'cloudHigh', label: 'Haute (>6000 m)' },
-    { key: 'cloudMid', label: 'Moyenne (2-6000 m)' },
-    { key: 'cloudLow', label: 'Basse (<2000 m)' },
+    { key: 'cloudHigh', label: 'Haute' },
+    { key: 'cloudMid', label: 'Moy.' },
+    { key: 'cloudLow', label: 'Basse' },
   ];
-  const rowH = 20, padL = 98, padR = 10, padT = 2, padB = 14;
-  const W = 640;
-  const innerW = W - padL - padR;
+  const rowH = 20, padT = 2, padB = 16;
   const H = padT + ROWS.length * rowH + padB;
-  const n = series.length;
-  const colW = innerW / n;
-  const xInterval = Math.max(1, Math.ceil(n / 9));
+  const innerW = Math.max(1, W - PAD_L - PAD_R);
+  const [d0, d1] = domain;
+  const xs = (ts) => PAD_L + ((ts - d0) / (d1 - d0)) * innerW;
+  const cellW = (stepMs / (d1 - d0)) * innerW;
+  if (series.length === 0) return null;
   return (
-    <div style={{ marginBottom: 2 }}>
-      <div style={{ fontSize: 12.5, fontWeight: 500, marginLeft: 8, marginBottom: 2 }}>
-        Nébulosité par altitude
+    <div>
+      <div style={{ fontSize: 12.5, fontWeight: 500, marginLeft: 16, marginBottom: 2 }}>Nébulosité par altitude</div>
+      <div ref={ref}>
+        {W > 0 && (
+          <svg width={W} height={H} style={{ display: 'block' }}>
+            {ROWS.map((row, ri) => (
+              <g key={row.key}>
+                <text x={PAD_L - 6} y={padT + ri * rowH + rowH / 2 + 3} fontSize="9" fill={C.muted} textAnchor="end">{row.label}</text>
+                {series.map((s, i) => {
+                  const v = s[row.key];
+                  const x0 = Math.max(PAD_L, xs(s.ts) - cellW / 2);
+                  const x1 = Math.min(W - PAD_R, xs(s.ts) + cellW / 2);
+                  const w = Math.max(0.5, x1 - x0 - 0.5);
+                  if (v == null) return <rect key={i} x={x0} y={padT + ri * rowH} width={w} height={rowH - 2} fill="#f0f1f3" />;
+                  return (
+                    <rect key={i} x={x0} y={padT + ri * rowH} width={w} height={rowH - 2} fill="#4b5768" fillOpacity={0.06 + (v / 100) * 0.85}>
+                      <title>{`${row.label} — ${s.xLabel} : ${Math.round(v)}% de couverture`}</title>
+                    </rect>
+                  );
+                })}
+              </g>
+            ))}
+            {midnightsIn(d0, d1).filter((ts) => ts > d0).map((ts) => (
+              <line key={ts} x1={xs(ts)} x2={xs(ts)} y1={padT} y2={padT + ROWS.length * rowH} stroke={DAY_LINE} strokeWidth={1.2} />
+            ))}
+            {timeTicks(d0, d1).map((ts) => (
+              <text key={'t' + ts} x={xs(ts)} y={H - 4} fontSize="9" fill={C.muted} textAnchor="middle">{tickLabel(ts)}</text>
+            ))}
+          </svg>
+        )}
       </div>
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ display: 'block' }}>
-        {ROWS.map((row, ri) => (
-          <g key={row.key}>
-            <text x={padL - 6} y={padT + ri * rowH + rowH / 2 + 3} fontSize="9" fill={C.muted} textAnchor="end">{row.label}</text>
-            {series.map((s, i) => {
-              const v = s[row.key];
-              if (v == null) {
-                return (
-                  <rect key={i} x={padL + i * colW} y={padT + ri * rowH} width={Math.max(0.5, colW - 0.5)} height={rowH - 2} fill="#f0f1f3" />
-                );
-              }
-              const alpha = 0.06 + (v / 100) * 0.85;
-              return (
-                <rect key={i} x={padL + i * colW} y={padT + ri * rowH} width={Math.max(0.5, colW - 0.5)} height={rowH - 2}
-                  fill="#4b5768" fillOpacity={alpha} rx={1}>
-                  <title>{`${row.label} — ${s.xLabel} : ${Math.round(v)}% de couverture`}</title>
-                </rect>
-              );
-            })}
-          </g>
-        ))}
-        {series.map((s, i) => (i % xInterval === 0 ? (
-          <text key={'t' + i} x={padL + i * colW + colW / 2} y={H - 3} fontSize="8" fill={C.muted} textAnchor="middle">{s.xLabel}</text>
-        ) : null))}
-      </svg>
-      <div style={{ fontSize: 10, color: C.muted, padding: '2px 4px 0', lineHeight: 1.3 }}>
-        Plus une case est foncée, plus la couche est couverte à cette échéance — utile en montagne pour distinguer un ciel haut voilé d'un vrai couvert bas.
+      <div style={{ fontSize: 10, color: C.muted, padding: '2px 16px 0', lineHeight: 1.3 }}>
+        Haute &gt;6000 m · Moyenne 2000-6000 m · Basse &lt;2000 m. Plus une case est foncée, plus la couche est couverte — utile en montagne pour distinguer un ciel haut voilé d'un vrai couvert bas.
       </div>
     </div>
   );
