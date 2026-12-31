@@ -828,7 +828,7 @@ function Dashboard({ locations, dashLoc, setDashLoc, onSaveLocation, isSaved }) 
                 <Th /><Th /><Th /><Th /><Th /><Th />
               </tr>
             </thead>
-            <tbody>
+            <tbody style={{ whiteSpace: 'nowrap' }}>
               {withDaySpansSplit(timeline, firstDailyIdx).map((r, i) => {
                 const { text, Icon } = wmoInfo(r.weathercode);
                 const tColor = tempColor(r.temp);
