@@ -34,6 +34,13 @@
       "lon": 6.4062705,
       "id": "beauregard-1798448232585",
       "main": true
+    },
+    {
+      "name": "Nina",
+      "lat": 6.4592234,
+      "lon": 1.9226376,
+      "id": "nina-1798722477369",
+      "main": false
     }
   ]
 }
